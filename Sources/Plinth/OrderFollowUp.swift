@@ -387,18 +387,64 @@ struct ShopFollowUpGroups: Equatable {
     var doneCount = 0
 }
 
+/// Every ID the order goes by: `publicId` and `id`, on the record and on an `order` envelope inside it, trimmed and
+/// without blanks (numbers as Slant sent them). Never a `name`, which two orders may share.
+func shopFollowUpOrderIDs(_ record: Record) -> Set<String> {
+    let order = Record(values: orderObject(record.values))
+    return Set([record.string("publicId"), record.string("id"), order.string("publicId"), order.string("id")]
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+}
+
+/// Whether Slant's own status says cancelled (either spelling, any case, padded), on the record or an `order`
+/// envelope. Never the display status.
+func shopFollowUpRecordIsCancelled(_ record: Record) -> Bool {
+    [record.values["status"], orderObject(record.values)["status"]].contains { orderStatusIsCancelled(($0 as? String) ?? "") }
+}
+
+/// The IDs of every order some copy in `records` shows as cancelled, widened to every ID any copy sharing one of them
+/// goes by (the loaded list and the recent read may name the same order by `publicId` in one copy and `id` in another).
+/// Slant keeps a cancelled order's shipping record and tracking (read-only GETs, 12 Dec 2026: CANCELLED with
+/// `fulfillment.status` SHIPPED), and a cancelled order never comes back, so one cancelled copy, with or without
+/// tracking, outweighs any other copy, however it reads.
+func shopFollowUpCancelledOrderIDs(_ records: [Record]) -> Set<String> {
+    let idSets = records.map(shopFollowUpOrderIDs)
+    var cancelled = Set<String>()
+    for (record, ids) in zip(records, idSets) where shopFollowUpRecordIsCancelled(record) { cancelled.formUnion(ids) }
+    guard !cancelled.isEmpty else { return [] }
+    var grew = true
+    while grew {
+        grew = false
+        for ids in idSets where !ids.isDisjoint(with: cancelled) && !ids.isSubset(of: cancelled) {
+            cancelled.formUnion(ids)
+            grew = true
+        }
+    }
+    return cancelled
+}
+
 /// Loaded orders with tracking, split by whether they carry a marketplace reference. Newest first (orders without a
 /// creation date last; ties keep Slant's order). Orders in `done` are counted, and listed only when `showDone`.
+/// Cancelled orders are left out (`shopFollowUpCancelledOrderIDs`), even when another copy of the order reads shipped
+/// or only that copy has tracking: there is nothing to send to the shop for them. Each order is listed once, under any
+/// of its IDs. The Orders list, the detail and Export Orders still show them.
 func shopFollowUpGroups(_ records: [Record], done: Set<String>, showDone: Bool = false) -> ShopFollowUpGroups {
-    let entries = records.enumerated().compactMap { offset, record in shopFollowUpEntry(record).map { (offset, $0) } }
+    let cancelled = shopFollowUpCancelledOrderIDs(records)
+    let entries = records.enumerated().compactMap { offset, record -> (Int, ShopFollowUpEntry, Set<String>)? in
+        let ids = shopFollowUpOrderIDs(record)
+        guard ids.isDisjoint(with: cancelled), !shopFollowUpRecordIsCancelled(record),
+              let entry = shopFollowUpEntry(record) else { return nil }
+        return (offset, entry, ids)
+    }
         .sorted { lhs, rhs in
             let left = lhs.1.created ?? orderMissingDateSortKey, right = rhs.1.created ?? orderMissingDateSortKey
             return left != right ? left > right : lhs.0 < rhs.0
         }
-        .map(\.1)
     var groups = ShopFollowUpGroups()
     var listed = Set<String>()
-    for entry in entries where listed.insert(entry.id).inserted {
+    for (_, entry, ids) in entries {
+        let keys = ids.union([entry.id])
+        guard keys.isDisjoint(with: listed) else { continue }
+        listed.formUnion(keys)
         let isDone = done.contains(entry.id)
         if isDone { groups.doneCount += 1 }
         guard !isDone || showDone else { continue }
@@ -488,11 +534,13 @@ func shopifyOrderName(_ sourceOrderID: String) -> String {
 }
 
 /// One row per Shopify order with tracking; several tracking numbers share the row, comma-separated. Other
-/// marketplaces' orders and orders that weren't imported are left out: their numbers mean nothing to Shopify. The
+/// marketplaces' orders, orders that weren't imported and cancelled orders (Slant's own status, any spelling) are left
+/// out: their numbers mean nothing to Shopify, or the order was cancelled. The
 /// company goes through `shopifyTrackingCompanyName`, as Send Tracking's does, so the two always name it alike.
 func shopifyTrackingCSVRows(_ entries: [ShopFollowUpEntry]) -> [[String]] {
     entries.compactMap { entry in
-        guard entry.isShopify, let id = entry.marketplaceID, !shopifyOrderName(id).isEmpty, !entry.trackingNumbers.isEmpty else { return nil }
+        guard entry.isShopify, !orderStatusIsCancelled(entry.status), let id = entry.marketplaceID,
+              !shopifyOrderName(id).isEmpty, !entry.trackingNumbers.isEmpty else { return nil }
         return [shopifyOrderName(id), entry.trackingNumbers.joined(separator: ","), shopifyTrackingCompanyName(shopifyTrackingCompany(entry))]
     }
 }
