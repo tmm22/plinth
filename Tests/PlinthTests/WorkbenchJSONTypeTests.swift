@@ -40,17 +40,17 @@ final class WorkbenchJSONTypeTests: XCTestCase {
     private func orderBody(item: String = #""type": "PRINT", "quantity": 2"#, extra: String = "") -> String {
         """
         {"platformId": "\(platform)", "customer": {"details": {"email": "a@example.com",
-         "address": {"name": "A", "line1": "1 Road", "line2": null, "city": "Town", "state": "CA", "zip": "90001", "country": "US"}}},
+         "address": {"name": "A", "line1": "1 Road", "city": "Town", "state": "CA", "zip": "90001", "country": "US"}}},
          "items": [{\(item), "publicFileServiceId": "\(file1)", "filamentId": "\(filament)"}]\(extra)}
         """
     }
 
     // MARK: Bodies
 
-    func testAWellFormedDraftStillPassesWithUnknownFieldsNullsAndFreeMetadata() throws {
+    func testAWellFormedDraftStillPassesWithUnknownFieldsAndFreeMetadata() throws {
         XCTAssertNoThrow(try validate(orderBody(), "POST /orders"))
-        // Unknown fields, an optional null, free metadata (additionalProperties) and an unlisted options key pass.
-        XCTAssertNoThrow(try validate(orderBody(extra: #", "futureField": [1, {"x": true}], "ownerId": null, "metadata": {"n": 1, "deep": {"list": [1, "a", null]}}, "options": {"shippingProvider": null, "somethingNew": 3}"#), "POST /orders"))
+        // Unknown fields, free metadata (additionalProperties) and an unlisted options key pass.
+        XCTAssertNoThrow(try validate(orderBody(extra: #", "futureField": [1, {"x": true}], "metadata": {"n": 1, "deep": {"list": [1, "a", null]}}, "options": {"somethingNew": 3}"#), "POST /orders"))
         // A whole number written with a decimal point is still that whole number.
         XCTAssertNoThrow(try validate(orderBody(item: #""type": "PRINT", "quantity": 2.0"#), "POST /orders"))
     }
@@ -79,6 +79,12 @@ final class WorkbenchJSONTypeTests: XCTestCase {
         // The bound still applies once the type is right.
         assertRefused(orderBody(item: #""type": "PRINT", "quantity": 0"#), "POST /orders", saying: "must be at least")
         XCTAssertNoThrow(try validate(#"{"options": {"filamentId": "\#(filament)", "quantity": 3}}"#, "POST /files/{publicFileId}/estimate"))
+    }
+
+    func testOptionalIsNotNullableAndNullArrayMembersCannotSkipTheItemSchema() {
+        assertRefused(#"{"publicIds": [null]}"#, "POST /orders/batch", saying: "body.publicIds[0] can’t be null.")
+        assertRefused(#"{"options": {"quantity": null}}"#, "POST /files/{publicFileId}/estimate", saying: "body.options.quantity can’t be null.")
+        XCTAssertNoThrow(try validateJSON(NSNull(), schema: ["type": "string", "nullable": true]))
     }
 
     func testStringFieldsRefuseNumbersBooleansAndContainers() {
@@ -117,7 +123,7 @@ final class WorkbenchJSONTypeTests: XCTestCase {
     /// fields, and fields shaped unlike the spec's `File`.
     private let placeholder = #"""
     {"filePlaceholder": {"id": 9999, "publicFileServiceId": "6f1c2b9e-0000-4000-8000-000000000001", "name": "Benchy",
-     "ownerId": null, "platformId": "6f1c2b9e-0000-4000-8000-000000000003", "type": "stl", "notes": null,
+     "platformId": "6f1c2b9e-0000-4000-8000-000000000003", "type": "stl", "notes": null,
      "createdAt": 1767225600000, "updatedAt": null, "fileURL": null, "metrics": {"x": "12.5", "y": null, "supportRequired": "no",
      "units": "mm", "volume": [1, 2]}, "STLMetrics": null, "somethingNew": {"nested": [true, null]}}}
     """#

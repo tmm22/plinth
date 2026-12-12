@@ -1023,10 +1023,11 @@ func workbenchOpaqueBodyPaths(endpointID: String) -> Set<String> {
 }
 
 /// Why a JSON value doesn't have its schema's declared `type`, or nil when it does (or no single type is declared).
-/// Null passes here: a required field's null is refused by the `required` check, and an optional one is left to Slant
-/// as before. Booleans are never numbers, and an integer must be whole and survive being sent exactly.
+/// Omitting an optional property differs from sending null. Free-form metadata is left alone, and a
+/// placeholder is returned to Slant verbatim. Booleans are never numbers.
 func workbenchJSONTypeProblem(_ value: Any, schema: [String: Any]) -> String? {
-    guard let type = schema["type"] as? String, !(value is NSNull) else { return nil }
+    guard let type = schema["type"] as? String else { return nil }
+    if value is NSNull { return schema["nullable"] as? Bool == true ? nil : "can’t be null." }
     let number = value as? NSNumber
     let isBoolean = number.map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
     switch type {
@@ -1050,7 +1051,9 @@ func jsonNumberIsExactInteger(_ number: NSNumber) -> Bool {
     let integerTypes: Set<String> = ["c", "C", "s", "S", "i", "I", "l", "L", "q", "Q"]
     if !(number is NSDecimalNumber), integerTypes.contains(String(cString: number.objCType)) { return true }
     let double = number.doubleValue
-    return double.isFinite && double.rounded(.towardZero) == double && abs(double) <= 9_007_199_254_740_991
+    guard double.isFinite, abs(double) < 9_007_199_254_740_992, let integer = Int64(exactly: double) else { return false }
+    // A decimal fraction can round to a whole Double before we compare it.
+    return !(number is NSDecimalNumber) || number.decimalValue == Decimal(integer)
 }
 
 func validateJSON(_ value: Any, schema: [String: Any], path: String = "body", opaquePaths: Set<String> = [],
