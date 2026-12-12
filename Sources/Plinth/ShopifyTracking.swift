@@ -62,7 +62,10 @@ struct ShopifyTrackingSession: Identifiable {
 }
 
 /// Imported Shopify orders with Slant tracking, not marked done in the shop, at most 50. A cancelled Slant order (Slant's
-/// own status, any spelling) is never offered, even if it still carries tracking: Slant cancels its fulfilment too.
+/// own status, any spelling) is never offered, even if it still carries tracking: Slant keeps a cancelled order's
+/// shipping record and tracking (read-only GETs, 12 Dec 2026), and it is never sent as fulfilled. Tracking for Your Shop
+/// already leaves out every order any loaded or recently read copy shows cancelled (`shopFollowUpGroups`); this is the
+/// second check, on the entry itself.
 func shopifyTrackingCandidates(_ entries: [ShopFollowUpEntry], done: Set<String>) -> [ShopifyTrackingCandidate] {
     var seen = Set<String>()
     return entries.compactMap { entry -> ShopifyTrackingCandidate? in
