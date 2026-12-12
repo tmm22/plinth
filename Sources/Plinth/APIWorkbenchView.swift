@@ -359,7 +359,7 @@ struct EndpointView: View {
                     (object, draftMarker) = workbenchDraftBodyAddingMarker(object, marker: newStudioDraftMarker())
                 }
                 if let schemaData = endpoint.bodySchema.data(using: .utf8), let schema = try JSONSerialization.jsonObject(with: schemaData) as? [String: Any], let object {
-                    try validateJSON(object, schema: schema)
+                    try validateJSON(object, schema: schema, opaquePaths: workbenchOpaqueBodyPaths(endpointID: endpoint.id))
                     if let metadata = (object as? [String: Any])?["metadata"] {
                         try validateOrderMetadata(metadata)
                     }
@@ -1015,7 +1015,48 @@ func workbenchPayAcceptedKeepsLock(replied: [String: Any]?, refreshed: [String: 
     batchPayAcceptedOutcomeStaysLocked(workbenchPayAcceptedOrder(replied: replied, refreshed: refreshed, requested: requested))
 }
 
-func validateJSON(_ value: Any, schema: [String: Any], path: String = "body") throws {
+/// Body fields the Workbench sends back exactly as Slant gave them: `confirm-upload` takes `direct-upload`'s
+/// `filePlaceholder` unchanged, and Slant's own object may hold nulls or fields shaped unlike the spec's `File`, so
+/// only its being an object is type-checked, never the fields inside it.
+func workbenchOpaqueBodyPaths(endpointID: String) -> Set<String> {
+    endpointID == "POST /files/confirm-upload" ? ["body.filePlaceholder"] : []
+}
+
+/// Why a JSON value doesn't have its schema's declared `type`, or nil when it does (or no single type is declared).
+/// Null passes here: a required field's null is refused by the `required` check, and an optional one is left to Slant
+/// as before. Booleans are never numbers, and an integer must be whole and survive being sent exactly.
+func workbenchJSONTypeProblem(_ value: Any, schema: [String: Any]) -> String? {
+    guard let type = schema["type"] as? String, !(value is NSNull) else { return nil }
+    let number = value as? NSNumber
+    let isBoolean = number.map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
+    switch type {
+    case "object": return value is [String: Any] ? nil : "must be an object."
+    case "array": return value is [Any] ? nil : "must be an array."
+    case "string": return value is String ? nil : "must be a string."
+    case "boolean": return isBoolean ? nil : "must be true or false."
+    case "number":
+        guard let number, !isBoolean, !(value is String) else { return "must be a number." }
+        return number.doubleValue.isFinite ? nil : "must be a finite number."
+    case "integer":
+        guard let number, !isBoolean, !(value is String) else { return "must be a whole number." }
+        return jsonNumberIsExactInteger(number) ? nil : "must be a whole number."
+    default: return nil
+    }
+}
+
+/// Whether a parsed JSON number is a whole number that is sent back exactly: an integer type, or a finite whole
+/// double smaller than 2^53 in size (from there a double no longer holds every whole number).
+func jsonNumberIsExactInteger(_ number: NSNumber) -> Bool {
+    let integerTypes: Set<String> = ["c", "C", "s", "S", "i", "I", "l", "L", "q", "Q"]
+    if !(number is NSDecimalNumber), integerTypes.contains(String(cString: number.objCType)) { return true }
+    let double = number.doubleValue
+    return double.isFinite && double.rounded(.towardZero) == double && abs(double) <= 9_007_199_254_740_991
+}
+
+func validateJSON(_ value: Any, schema: [String: Any], path: String = "body", opaquePaths: Set<String> = [],
+                  checksTypes: Bool = true) throws {
+    if checksTypes, let problem = workbenchJSONTypeProblem(value, schema: schema) { throw StudioError("\(path) \(problem)") }
+    let childrenCheckTypes = checksTypes && !opaquePaths.contains(path)
     if let object = value as? [String: Any] {
         for name in schema["required"] as? [String] ?? [] {
             guard let field = object[name], !(field is NSNull) else { throw StudioError("\(path).\(name) is required.") }
@@ -1025,10 +1066,14 @@ func validateJSON(_ value: Any, schema: [String: Any], path: String = "body") th
             throw StudioError("\(path) must have at most \(maxProperties) fields.")
         }
         for (key, child) in schema["properties"] as? [String: [String: Any]] ?? [:] {
-            if let field = object[key] { try validateJSON(field, schema: child, path: "\(path).\(key)") }
+            if let field = object[key] {
+                try validateJSON(field, schema: child, path: "\(path).\(key)", opaquePaths: opaquePaths, checksTypes: childrenCheckTypes)
+            }
         }
     } else if let array = value as? [Any], let child = schema["items"] as? [String: Any] {
-        for (index, item) in array.enumerated() { try validateJSON(item, schema: child, path: "\(path)[\(index)]") }
+        for (index, item) in array.enumerated() {
+            try validateJSON(item, schema: child, path: "\(path)[\(index)]", opaquePaths: opaquePaths, checksTypes: childrenCheckTypes)
+        }
     }
     if let string = value as? String {
         if let minLength = schemaInt(schema["minLength"]), string.count < minLength {
@@ -1073,6 +1118,9 @@ func validateQueryParameter(name: String, value: String, schema: [String: Any]) 
     }
     if schema["type"] as? String == "integer" || schema["type"] as? String == "number" {
         guard let number = Double(value) else { throw StudioError("\(name) must be a number.") }
+        // `Double` also reads "nan", "inf" and fractions, which an integer page or limit can't be.
+        guard number.isFinite else { throw StudioError("\(name) must be a finite number.") }
+        if schema["type"] as? String == "integer", Int(value) == nil { throw StudioError("\(name) must be a whole number.") }
         if let minimum = schemaDouble(schema["minimum"]), number < minimum { throw StudioError("\(name) must be at least \(minimum).") }
         if let maximum = schemaDouble(schema["maximum"]), number > maximum { throw StudioError("\(name) must be at most \(maximum).") }
     }
