@@ -309,6 +309,7 @@ struct EndpointView: View {
         .modifier(WorkbenchReturnDefaultModifier(enabled: usesReturn))
     }
     var warning: String {
+        if let upload = WorkbenchUpload(rawValue: endpoint.id) { return upload.warning }
         if isChargeEndpoint { return "This charges payment and submits the order for printing and shipping. Confirm the order’s current costs and delivery details before sending." }
         if endpoint.method == "DELETE" { return workbenchDeleteWarning(path: endpoint.path) }
         return "This sends the request below to the live production API. Webhook requests contact the endpoint configured for your platform."
@@ -551,6 +552,24 @@ struct EndpointView: View {
         responseStatus = nil; responseData = nil; responseText = ""; responseJSON = nil; showSecrets = false
         mutateTask?.cancel()
         mutateTask = Task {
+            let upload = WorkbenchUpload(rawValue: request.endpoint.id)
+            var protectedFiles: [String: String] = [:]
+            if let upload {
+                guard !store.librarySaveBlocked else { mutationNote = libraryUploadBlockedMessage; return }
+                do {
+                    if let name = try upload.nameToCheck(request.body) {
+                        mutationNote = nil
+                        guard let result = await store.checkUploadName(name, retryHint: "Go back and review the request again.",
+                                                                     onFailure: { mutationNote = $0 }) else { return }
+                        if case .conflict(let existing, let suggested) = result.check {
+                            mutationNote = "Nothing was uploaded. Your Slant files already include “\(existing)”. Go back and use a different name such as “\(suggested)”, or replace the file in Models."
+                            return
+                        }
+                        protectedFiles = uploadProtectedFilesAddingLibraryLinks(result.protectedFiles(), models: store.localModels, replacing: nil)
+                    }
+                } catch { mutationNote = error.localizedDescription; return }
+                guard !Task.isCancelled, confirming else { return }
+            }
             var wrote = false
             var draftAttempt = DraftCreateAttempt.notSent
             let isOpenSCAD = request.endpoint.path == "/files/openScad"
@@ -575,20 +594,25 @@ struct EndpointView: View {
                     }
                 }
                 defer { if isOpenSCAD { openSCAD.quota.finish() } }
-                // Quit asks first until a draft create has its answer (PlinthApp.swift).
-                let write = request.isDraftCreate ? SlantWritesInFlight.shared.begin(.draft) : nil
+                // Quit asks first until a draft create or file upload has its answer (PlinthApp.swift).
+                let kind: SlantWriteKind? = request.isDraftCreate ? .draft : (upload != nil ? .upload : nil)
+                let write = kind.map { SlantWritesInFlight.shared.begin($0) }
                 defer { if let write { SlantWritesInFlight.shared.end(write) } }
                 mutationAttempted = true
                 let response: APIResponse
                 do {
                     response = try await store.client.request(request.endpoint.method, path: request.path, query: request.query, body: request.body)
+                    // Count even a reply whose placeholder would overwrite a protected file.
+                    store.noteBackgroundRateLimit(from: response)
+                    try upload?.checkReply(responseObject(response), protectedFiles: protectedFiles)
                 } catch {
+                    if let id = upload?.unconfirmedFileID(request.body), !orderMutationErrorProvesNoEffect(error, method: "POST") {
+                        store.noteUnconfirmedWorkbenchFile(id)
+                    }
                     draftAttempt = .failed(error)
                     openSCADFailure = error
                     throw error
                 }
-                // The shared allowance figure (`APIResponse.rateLimit` is empty for OpenSCAD's own hourly figures).
-                store.noteBackgroundRateLimit(from: response)
                 if request.isDraftCreate {
                     // As the composer: a draft is confirmed only by a reply naming it (`publicId` or `id`). Without
                     // one the outcome stays unknown, so this isn't a success and the sheet keeps Send locked.
@@ -641,7 +665,11 @@ struct EndpointView: View {
                 dismissConfirm()
             } else if let sheetFailure {
                 // Send stays locked once the request was sent (`mutationAttempted`), whichever way it failed.
-                mutationNote = workbenchSendFailureNote(sheetFailure, method: request.endpoint.method, sent: mutationAttempted)
+                if sheetFailure is UploadWouldOverwriteExistingFile || (upload == .direct && sheetFailure is StudioError) {
+                    mutationNote = sheetFailure.localizedDescription
+                } else {
+                    mutationNote = workbenchSendFailureNote(sheetFailure, method: request.endpoint.method, sent: mutationAttempted)
+                }
             }
         }
     }

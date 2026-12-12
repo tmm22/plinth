@@ -1798,19 +1798,22 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
     /// `error` and nothing may be uploaded. `retryHint` names how to try again where the check was started. The list
     /// read here feeds the check and the pre-PUT guard only and never replaces `files`. Never retried.
     func checkUploadName(_ name: String, linkedFileID: String? = nil,
-                         retryHint: String = slantUploadNameCheckRetryInModels) async -> SlantUploadNameCheckResult? {
+                         retryHint: String = slantUploadNameCheckRetryInModels,
+                         onFailure: ((String) -> Void)? = nil) async -> SlantUploadNameCheckResult? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         var result: SlantUploadNameCheckResult?
         let generation = connectGeneration
         _ = await run("Check Slant file names", handlesError: { error in
+            let message: String
             if error is SlantUploadNameCheckRateLimited {
-                self.error = slantUploadNameCheckRateLimitedMessage
+                message = slantUploadNameCheckRateLimitedMessage
             } else if error is SlantUploadNameCheckTooManyFiles {
-                self.error = slantUploadNameCheckTooManyFilesMessage
+                message = slantUploadNameCheckTooManyFilesMessage
             } else {
-                self.error = slantUploadNameCheckFailedMessage(name: trimmed, reason: friendlyAPIMessage(error), retryHint: retryHint)
+                message = slantUploadNameCheckFailedMessage(name: trimmed, reason: friendlyAPIMessage(error), retryHint: retryHint)
             }
+            if let onFailure { onFailure(message) } else { self.error = message }
             return true
         }) {
             progress = "Checking your Slant files…"
@@ -2392,6 +2395,12 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
         if ok { await refresh() }
         return ran && ok
     }
+    /// A manual storage PUT can have changed the file before the Workbench sends confirm-upload. When Slant
+    /// doesn't confirm it, discard any links and stale estimate for the placeholder's own public ID only.
+    func noteUnconfirmedWorkbenchFile(_ id: String) {
+        let names = clearLinks(toFileIDs: [id], alsoUnlinking: nil)
+        if !names.isEmpty || !libraryCarriedEntries.isEmpty { saveModels() }
+    }
     /// After Slant confirmed that `fileID` now holds a model uploaded from outside the library (Upload from URL, or a
     /// Workbench `POST /files` or `confirm-upload`): Slant keeps one file per owner and name, so no library model (or
     /// carried entry) keeps a link to that file, and an estimate for it is no longer current. `alreadyUnlinked` names
@@ -2847,17 +2856,17 @@ func uploadReplacementRestoreNote(fileName: String, leftUnlinked: [String], rest
     return [uploadReplacementRestoreNotSavedNote(modelCount: leftUnlinked.count), note].compactMap { $0 }.joined(separator: " ")
 }
 
-/// Whether a `GET /files` page can be used for the same-name check: a list (empty is fine), and when it has rows, at
-/// least one names its file. A reply in another shape could hide a name, so it stops the upload instead.
+/// A single unreadable row could hide a matching file. Empty pages are fine.
 func slantFileNamePageIsReadable(_ json: Any?) -> Bool {
     guard let root = json as? [String: Any] else { return false }
     let rows: [Any]
     if let list = root["data"] as? [Any] { rows = list }
     else if let data = root["data"] as? [String: Any], let list = data["files"] as? [Any] { rows = list }
     else { return false }
-    let records = rows.compactMap { $0 as? [String: Any] }
-    guard records.count == rows.count else { return false }
-    return records.isEmpty || records.contains { $0["name"] is String }
+    return rows.allSatisfy { row in
+        guard let name = (row as? [String: Any])?["name"] as? String else { return false }
+        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 /// The most pages of 100 the same-name check reads (5,000 files).
