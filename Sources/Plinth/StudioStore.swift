@@ -949,8 +949,21 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
     @Published var webhookSecretUncertainPlatformIDs: Set<String> = []
     @Published var deadWebhooks: [String: [Record]] = [:]
     /// Local models whose last upload failed after `confirm-upload` was sent without a clear answer, so Slant may hold
-    /// the file. Memory only; Models suggests Refresh before uploading again (`uploadUnconfirmedMessage`).
-    @Published var unconfirmedUploadModelIDs: Set<UUID> = []
+    /// the file. The warning survives key changes for the session, but the file ID does not.
+    @Published var unconfirmedUploadModelIDs: Set<UUID> = [] {
+        // A kept file ID lasts only while its model's upload is unconfirmed.
+        didSet {
+            let kept = unconfirmedUploadTargets.filter { unconfirmedUploadModelIDs.contains($0.key) }
+            if kept.count != unconfirmedUploadTargets.count { unconfirmedUploadTargets = kept }
+        }
+    }
+    /// For Check Upload (UnconfirmedUploadCheck.swift): the `publicFileServiceId` Slant offered for each model's
+    /// unconfirmed upload (never a Replace File's), checked by `unconfirmedUploadTargetID`. Memory only; dropped on
+    /// Disconnect or a key change, by the model's next unclear or confirmed upload or Replace File, and when that file's
+    /// contents change this session (`noteLibraryFilesChanged`).
+    @Published private(set) var unconfirmedUploadTargets: [UUID: String] = [:]
+    /// Bumped by every Check Upload press and account reset, so a late reply never selects anything.
+    private var unconfirmedUploadCheckAttempt = 0
     /// Shown once by Models after an upload Slant stored in a file other library models were linked to
     /// (`uploadLinkMovedNotice`); their links were cleared.
     @Published var uploadLinkMovedMessage: String?
@@ -1229,6 +1242,9 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         libraryUnlinkedFileIDs.formUnion(ids)
         for id in ids { libraryFileUploadedBy[id] = nil }
+        // That file may now hold something else: Check Upload no longer points at it.
+        let kept = unconfirmedUploadTargets.filter { !ids.contains($0.value) }
+        if kept.count != unconfirmedUploadTargets.count { unconfirmedUploadTargets = kept }
     }
     /// Undo for `removeLocalModel`: moves the file back from the Trash and reinserts the same entry.
     func restoreRemovedModel(_ removed: RemovedLibraryModel, undoManager: UndoManager? = nil) {
@@ -1449,6 +1465,9 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
         lastDelivery = nil; pendingOrderPrefill = nil; orderFilter = OrderFilter()
         disabledPlatformsThisSession = []; webhookSecretUncertainPlatformIDs = []; deadWebhooks = [:]; componentCategories = []
         importedSaleAmounts = [:]
+        // File IDs from one account are never read with another key; a check in flight never applies.
+        unconfirmedUploadTargets = [:]
+        unconfirmedUploadCheckAttempt += 1
     }
     // The pay/cancel lock, the unconfirmed draft-create notice and the import ledger are deliberately NOT cleared
     // by a key change or Disconnect: Studio can't tell whether a new key belongs to the same Slant account, and a
@@ -1887,6 +1906,8 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
         var succeeded = false
         // Library links are protected too (a linked file may be missing from the list just read); only the file the
         // seller chose to replace may be written over.
+        // The list can lag a timed-out confirmation. Keep those files protected even before they appear.
+        let protectedFiles = protectingUnconfirmedUploads(protectedFiles, targets: unconfirmedUploadTargets)
         let guarded = uploadProtectedFilesAddingLibraryLinks(protectedFiles, models: localModels, replacing: replacing?.fileID)
         let replacedFileID = replacing?.fileID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         // What a Replace File's unlinking before sending changed (this model's own link included); nil when nothing
@@ -1908,15 +1929,22 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
                 self.error = uploadReplacementPartialMessage(fileName: replacing?.fileName ?? "", modelName: model.name, otherModelNames: others)
                 return true
             }
-            if uploadOutcomeUnknown(stage: failedStage, error: error) {
-                unconfirmedUploadModelIDs.insert(capturedID)
-            }
             // Once the PUT may have started, the file Slant offered may hold some of this model: a model put back by
             // Undo (or a carried entry) never keeps a link to it. The pre-PUT guard kept every listed model's file safe.
             if failedStage == .uploading || failedStage == .confirming, let offered = target.value {
                 noteLibraryFilesChanged([offered])
             }
+            // Check Upload looks for exactly the file Slant offered this attempt (never for a Replace File); an unclear
+            // attempt without a usable ID forgets an earlier one.
             var message = uploadFailureMessage(stage: failedStage, error: error)
+            if uploadOutcomeUnknown(stage: failedStage, error: error) {
+                unconfirmedUploadModelIDs.insert(capturedID)
+                unconfirmedUploadTargets[capturedID] = replacing == nil
+                    ? unconfirmedUploadTargetID(target.value, uploadName: capturedName) : nil
+                if model.remoteID == nil, let id = unconfirmedUploadTargets[capturedID] {
+                    message = uploadUnconfirmedStatus(hasTarget: true, listed: unconfirmedUploadListedRecord(files, targetID: id) != nil)
+                }
+            }
             // A Replace File that stopped before any bytes could be sent: the replaced file still holds what it held, so
             // the links cleared before asking Slant come back where that is still safe. Only the models left unlinked
             // are named; when every link came back, the message needs nothing more.
@@ -1933,6 +1961,11 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
             // Quit asks first until the upload has its answer (PlinthApp.swift).
             let write = SlantWritesInFlight.shared.begin(.upload)
             defer { SlantWritesInFlight.shared.end(write) }
+            // A Replace File changes what a kept Check Upload target may hold: forget this model's, and any for that file.
+            if replacing != nil {
+                unconfirmedUploadTargets[capturedID] = nil
+                if !replacedFileID.isEmpty { unconfirmedUploadTargets = unconfirmedUploadTargets.filter { $0.value != replacedFileID } }
+            }
             // A Replace File unlinks every model from the replaced file before anything is sent, and saves that, so a
             // quit or crash mid-upload never leaves a model linked to a file that may hold another model's bytes. A
             // confirmed upload links this model again; a stop before any bytes could be sent puts the links back. When
@@ -2118,6 +2151,56 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
             let object = responseObject(response)
             guard uploadedFileID(object) == trimmed else { throw StudioError("Slant didn’t return this model. Refresh and try again.") }
             files = filesUpdating(files, with: object, id: trimmed)
+        }
+    }
+    /// Show Upload: selects the loaded cloud file whose `publicFileServiceId` is exactly the kept target of this model's
+    /// unconfirmed upload, while that model is selected. No request or library link.
+    func showUnconfirmedUpload(modelID: UUID) {
+        guard !busy, selectedLocalID == modelID, unconfirmedUploadModelIDs.contains(modelID),
+              let target = unconfirmedUploadTargets[modelID],
+              unconfirmedUploadListedRecord(files, targetID: target) != nil else { return }
+        selectedLocalID = nil
+        fileID = target
+        estimate = nil
+    }
+    /// Check Upload: one read-only `GET /files/{id}` for the file Slant offered this model's unconfirmed upload, inside
+    /// `run`, never retried or polled. Only a reply whose `publicFileServiceId` is exactly that ID counts: it is added to
+    /// (or updated in) the loaded files and, while the seller still has this model selected, selected with the estimate
+    /// cleared. Nothing is linked and the model stays unconfirmed. Anything else leaves everything as it was, with
+    /// guidance (`unconfirmedUploadCheckFailureMessage`).
+    func checkUnconfirmedUpload(modelID: UUID) async {
+        guard !busy, hasKey, selectedLocalID == modelID, unconfirmedUploadModelIDs.contains(modelID),
+              let target = unconfirmedUploadTargets[modelID] else { return }
+        unconfirmedUploadCheckAttempt += 1
+        let attempt = unconfirmedUploadCheckAttempt
+        let generation = connectGeneration
+        _ = await run("Check upload", handlesError: { error in
+            guard generation == connectGeneration, unconfirmedUploadTargets[modelID] == target else { return true }
+            self.error = unconfirmedUploadCheckFailureMessage(error)
+            return true
+        }) {
+            let response = try await client.request("GET", path: "/files/\(encodedSegment(target))")
+            // A reply for another account, or for a target since forgotten, is dropped.
+            guard generation == connectGeneration, unconfirmedUploadTargets[modelID] == target,
+                  !deletedCloudFileIDs.contains(target) else { return }
+            noteRateLimit(from: response)
+            let object = responseObject(response)
+            guard unconfirmedUploadReplyMatches(object, targetID: target) else { throw UnconfirmedUploadCheckMismatch() }
+            if files.contains(where: { $0.id == target }) {
+                guard unconfirmedUploadListedRecord(files, targetID: target) != nil else { throw UnconfirmedUploadCheckMismatch() }
+                files = filesUpdating(files, with: object, id: target)
+            } else {
+                files.insert(Record(values: object), at: 0)
+            }
+            let select = unconfirmedUploadCheckShouldSelect(
+                selectedLocalID: selectedLocalID, modelID: modelID, attempt: attempt, latestAttempt: unconfirmedUploadCheckAttempt,
+                generation: generation, currentGeneration: connectGeneration, targetNow: unconfirmedUploadTargets[modelID],
+                checkedTarget: target)
+            if select {
+                selectedLocalID = nil
+                fileID = target
+                estimate = nil
+            }
         }
     }
     @discardableResult

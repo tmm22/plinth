@@ -1522,6 +1522,11 @@ extension StudioStore {
             }
             return
         }
+        if stlExceedsPrintToolLimit(at: model.url) {
+            let message = "No print-ready copy was made. Print tools support up to \(STLMesh.maximumTriangles.formatted()) triangles and 128 MB."
+            recordPrintPreparationStatus(PrintPreparationStatus(outcome: .noCopy, lines: [message], date: Date()), for: model.id)
+            return
+        }
         printPreparationQueue.enqueue(PrintPreparationJob(modelID: model.id, url: model.url, name: model.name,
                                                           savedIntent: designEditIntent(model), automatic: true,
                                                           keptPlacement: printPreparationKeptPlacementReason(model, origin: origin)))

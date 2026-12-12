@@ -288,6 +288,45 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(paths, ["/v2/api/files/direct-upload", "/model.stl", "/v2/api/files/confirm-upload"])
     }
 
+    /// Storage can accept the entire STL before the confirmation gateway times out. Only the public ID from
+    /// direct-upload can identify that attempt later. Neither write may be repeated to find out what happened.
+    func testConfirmationGatewayTimeoutKeepsTheOfferedFileIDWithoutRetrying() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".stl")
+        try Data("model".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let requests = PathRecorder()
+        StubProtocol.handler = { request in
+            let call = "\(request.httpMethod ?? "") \(request.url?.path ?? "")"
+            requests.append(call)
+            switch call {
+            case "POST /v2/api/files/direct-upload":
+                return (200, [:], Data(#"{"data":{"presignedUrl":"https://storage.example/model.stl","filePlaceholder":{"id":7,"publicFileServiceId":"file-new"}}}"#.utf8))
+            case "PUT /model.stl":
+                return (200, [:], Data())
+            case "POST /v2/api/files/confirm-upload":
+                return (504, ["Content-Type": "text/html"], Data("<html>Gateway Timeout</html>".utf8))
+            default:
+                XCTFail("Unexpected request \(call)")
+                return (500, [:], Data())
+            }
+        }
+        let stage = UploadStageBox()
+        let target = UploadTargetBox()
+        do {
+            _ = try await client().upload(file: file, name: "Model", platformId: "platform", ownerId: "",
+                                          protectedFiles: [:], replacing: nil,
+                                          onPlaceholder: { target.value = uploadPlaceholderFileID($0) },
+                                          stage: { stage.value = $0 })
+            XCTFail("A 504 is not a confirmation")
+        } catch {
+            guard case APIError.http(504, _, _, _) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertEqual(stage.value, .confirming)
+            XCTAssertEqual(target.value, "file-new")
+            XCTAssertTrue(uploadOutcomeUnknown(stage: stage.value, error: error))
+        }
+        XCTAssertEqual(requests.all, ["POST /v2/api/files/direct-upload", "PUT /model.stl", "POST /v2/api/files/confirm-upload"])
+    }
+
     func testUploadRejectsInsecurePresignedURLBeforeSendingFile() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data("model".utf8).write(to: file)

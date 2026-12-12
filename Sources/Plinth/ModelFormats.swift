@@ -57,20 +57,22 @@ enum ModelFormatError: LocalizedError, Equatable {
     }
 }
 
-/// Reads any model the library accepts, within the same 128 MB / 500,000-triangle limits as STL.
-func loadPreviewModel(from url: URL) throws -> PreviewModel {
+/// Only the inspector can opt into a higher STL display limit. The byte cap applies to every format.
+func loadPreviewModel(from url: URL, forInspector: Bool = false) throws -> PreviewModel {
     guard let format = ModelFileFormat(url: url) else { throw ModelFormatError.unsupportedFormat }
     let access = url.startAccessingSecurityScopedResource()
     defer { if access { url.stopAccessingSecurityScopedResource() } }
-    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+    var currentURL = url
+    currentURL.removeCachedResourceValue(forKey: .fileSizeKey)
+    let size = try currentURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
     guard size <= STLMesh.maximumBytes else { throw STLMesh.ParseError.oversized }
-    return try parsePreviewModel(Data(contentsOf: url, options: .mappedIfSafe), format: format)
+    return try parsePreviewModel(Data(contentsOf: url, options: .mappedIfSafe), format: format, forInspector: forInspector)
 }
 
-func parsePreviewModel(_ data: Data, format: ModelFileFormat) throws -> PreviewModel {
+func parsePreviewModel(_ data: Data, format: ModelFileFormat, forInspector: Bool = false) throws -> PreviewModel {
     switch format {
     case .stl:
-        let mesh = try STLMesh.parse(data)
+        let mesh = try STLMesh.parse(data, maximumTriangles: forInspector ? previewDisplayMaximumTriangles : STLMesh.maximumTriangles)
         return PreviewModel(mesh: mesh, format: .stl, objectCount: 1, partExtents: [mesh.maximum - mesh.minimum])
     case .obj:
         let parsed = try OBJParser.parseWithReport(data)

@@ -73,6 +73,7 @@ struct ModelsView: View {
     /// An upload whose name is already in the seller's Slant files, waiting for Upload as… / Replace File / Cancel.
     @State private var pendingNameConflict: UploadNameConflict?
     @State private var previewMesh: LoadedPreviewMesh?
+    @State private var oversizedSTLs: Set<URL> = []
     @State private var savingScaledCopy = false
     @State private var savingSTLCopy = false
     @Environment(\.undoManager) private var undoManager
@@ -236,6 +237,8 @@ struct ModelsView: View {
                 let modelsByID = libraryModelsByID(store.localModels)
                 ForEach(shownModels) { model in
                     let copyCaption = libraryCopyCaption(model, modelsByID: modelsByID)
+                    let badge = localModelUploadBadge(isLinked: model.remoteID != nil,
+                                                      unconfirmed: store.unconfirmedUploadModelIDs.contains(model.id))
                     HStack(spacing: 10) {
                         LocalModelThumbnail(model: model, size: 30)
                         VStack(alignment: .leading, spacing: 3) {
@@ -249,18 +252,22 @@ struct ModelsView: View {
                             }
                             // "Preparing for printing…" while the automatic print-ready copy is made (PrintPreparation.swift).
                             PrintPreparationRowNote(queue: store.printPreparationQueue, modelID: model.id)
-                            StudioBadge(
-                                text: model.remoteID == nil ? "Ready to upload" : "Uploaded",
-                                tone: model.remoteID == nil ? .neutral : .success
-                            )
+                            StudioBadge(text: badge.text, tone: badge.tone)
                         }
                     }
                     .padding(.vertical, 3)
                     .tag(LibrarySelection.local(model.id))
                     // One element, so VoiceOver reads the row once rather than once per text in it.
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(nameWithDetail(model.name, nameDetails[model.id]))\(copyCaption.map { ", \($0)" } ?? ""), \(model.remoteID == nil ? "Ready to upload" : "Uploaded")")
+                    .accessibilityLabel("\(nameWithDetail(model.name, nameDetails[model.id]))\(copyCaption.map { ", \($0)" } ?? ""), \(badge.text)")
                     .contextMenu { localModelMenuItems(model) }
+                    // Right-clicking a row need not select it or load its 3D preview first.
+                    .task(id: model.url) {
+                        let url = model.url
+                        guard model.supportsPreview, !oversizedSTLs.contains(url) else { return }
+                        let overLimit = await Task.detached(priority: .utility) { stlExceedsPrintToolLimit(at: url) }.value
+                        if overLimit, !Task.isCancelled { oversizedSTLs.insert(url) }
+                    }
                     // Drag out to Finder or another app: a named copy of the file, never the library file (ModelDragExport.swift).
                     .onDrag { ModelDragExport.itemProvider(for: model) }
                 }
@@ -443,13 +450,13 @@ struct ModelsView: View {
                                                         inherited: loaded.sourceDetails.isEmpty)
                             }
                         }
-                        if let local = store.selectedLocal {
+                        if let local = store.selectedLocal, !oversizedSTLs.contains(local.url) {
                             // The automatic print-ready copy: progress, or what it did (PrintPreparationView.swift).
                             PrintPreparationPanel(queue: store.printPreparationQueue, model: local).id(local.id)
                         }
                         scaleNoticeBlock
                         printConfigurationCard.id("print-configuration")
-                        if let local = store.selectedLocal {
+                        if let local = store.selectedLocal, !oversizedSTLs.contains(local.url) {
                             if local.supportsPreview {
                                 ImproveForPrintingSection(model: local, loaded: previewMesh.flatMap { $0.url == local.url ? $0 : nil })
                                     .id(local.id)
@@ -513,10 +520,11 @@ struct ModelsView: View {
                 if let local = store.selectedLocal {
                     ModelPreview(url: local.url, showsPrintBed: local.printRecipe != nil,
                                  overhangsIgnoreNarrowCeilings: local.printPreparation?.internalWalls != nil
-                                     || local.fromPrintReadyCopy == true) { url, model in
+                                     || local.fromPrintReadyCopy == true) { url, model, overLimit in
+                        if overLimit { oversizedSTLs.insert(url) } else { oversizedSTLs.remove(url) }
                         previewMesh = model.map { LoadedPreviewMesh(url: url, model: $0) }
                     }
-                    .frame(height: 260)
+                    .frame(minHeight: 260)
                 } else {
                     Color(nsColor: .controlBackgroundColor).frame(height: 260)
                 }
@@ -649,7 +657,7 @@ struct ModelsView: View {
         Button("Save as Product…") {
             store.openSavedProducts(prefill: savedProductPrefill(for: model, selectedFilamentID: store.filamentID))
         }
-        if printPreparationManualBlockedReason(model) == nil {
+        if !oversizedSTLs.contains(model.url), printPreparationManualBlockedReason(model) == nil {
             // Local only: queues a separate print-ready copy (PrintPreparation.swift). Never uploads; no shortcut.
             Button("Make Print-Ready Copy") { store.makePrintReadyCopy(modelID: model.id) }
                 .disabled(store.printPreparationQueue.isPreparing(model.id))
@@ -721,12 +729,23 @@ struct ModelsView: View {
             && (store.selectedLocal.map { store.unconfirmedUploadModelIDs.contains($0.id) && $0.remoteID == nil } ?? false)
         let uploadFailed = uploadUnconfirmed
             || (step == .needsUpload && (store.selectedLocal.map { uploadFailedIDs.contains($0.id) && $0.remoteID == nil } ?? false))
+        // The file Slant offered the unconfirmed upload (Check Upload), and whether that exact file is already loaded.
+        let uploadTarget = uploadUnconfirmed ? store.selectedLocal.flatMap { store.unconfirmedUploadTargets[$0.id] } : nil
+        let targetListed = uploadTarget.map { unconfirmedUploadListedRecord(store.files, targetID: $0) != nil } ?? false
+        let shownNote = store.selectedLocalID == nil ? unconfirmedUploadShownNote(
+            file: selectedCloud, targets: store.unconfirmedUploadTargets, models: store.localModels) : nil
         return HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(selectedModelName).font(.headline).lineLimit(1)
-                Text(actionStatus(step, uploadFailed: uploadFailed, unconfirmed: uploadUnconfirmed))
+                Text(uploadUnconfirmed && !store.busy
+                     ? uploadUnconfirmedStatus(hasTarget: uploadTarget != nil, listed: targetListed)
+                     : actionStatus(step, uploadFailed: uploadFailed))
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let shownNote {
+                    Text(shownNote).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if step == .needsUpload, let local = store.selectedLocal {
                     // "A print-ready copy exists · Show Copy": only selects the copy (PrintPreparationView.swift).
                     PrintReadyCopyHint(model: local)
@@ -739,9 +758,21 @@ struct ModelsView: View {
                     // Slant may already hold the file and a standard key can't delete it: check first, then ask.
                     Button("Upload Again…") { startUpload(local.id, reupload: true) }
                         .disabled(!store.hasKey || store.platformID.isEmpty)
-                    Button("Refresh") { Task { await store.refresh() } }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!store.hasKey)
+                    if uploadTarget != nil, targetListed {
+                        // Selects the loaded file with exactly that ID; no request, nothing linked.
+                        Button("Show Upload") { store.showUnconfirmedUpload(modelID: local.id) }
+                            .buttonStyle(.borderedProminent)
+                    } else if uploadTarget != nil {
+                        // One read-only GET of that exact file per press; never polled or retried.
+                        Button("Check Upload") { Task { await store.checkUnconfirmedUpload(modelID: local.id) } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!store.hasKey)
+                            .help("Looks in your Slant files for the file this upload was sent to. Nothing is uploaded or linked.")
+                    } else {
+                        Button("Refresh") { Task { await store.refresh() } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!store.hasKey)
+                    }
                 } else if uploadFailed {
                     Button("Upload Again") { startUpload() }
                         .buttonStyle(.borderedProminent)
@@ -875,9 +906,8 @@ struct ModelsView: View {
         }
     }
 
-    private func actionStatus(_ step: ModelsNextStep, uploadFailed: Bool, unconfirmed: Bool) -> String {
+    private func actionStatus(_ step: ModelsNextStep, uploadFailed: Bool) -> String {
         if store.busy { return store.progress.isEmpty ? "Working…" : store.progress }
-        if unconfirmed { return uploadUnconfirmedStatusText }
         if uploadFailed { return "Upload didn’t finish. Your local model is still available." }
         if step == .needsPlatform { return platformSetupStatus(currentPlatformSetupAction) }
         if step == .needsEstimate || step == .estimateStale || step == .readyForDraft {

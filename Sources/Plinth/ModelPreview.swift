@@ -7,8 +7,8 @@ struct ModelPreview: View {
     var showsPrintBed = false
     /// Show Overhangs leaves out internal walls' slot ceilings, as Review for Printing does on print-ready copies.
     var overhangsIgnoreNarrowCeilings = false
-    /// Reports the parsed model (or nil) for the URL just loaded, so callers can check it without parsing again.
-    var onModelChange: ((URL, PreviewModel?) -> Void)? = nil
+    /// Reports the tools' mesh and whether the STL exceeds their limit. Large meshes stay inside the preview.
+    var onModelChange: ((URL, PreviewModel?, Bool) -> Void)? = nil
     @State private var model: PreviewModel?
     @State private var failure: String?
     @State private var isLoading = false
@@ -35,14 +35,17 @@ struct ModelPreview: View {
         ZStack {
             Color(nsColor: .controlBackgroundColor)
             if let model {
-                STLSceneView(mesh: model.mesh, showsPrintBed: showsPrintBed, overhangs: showOverhangs ? currentOverhangs : nil)
-                    // Named for VoiceOver from what the caption already shows; never the file's path or name.
-                    .accessibilityElement()
-                    .accessibilityLabel("3D preview")
-                    .accessibilityValue(previewAccessibilityValue(model, overhangsShown: showOverhangs && currentOverhangs != nil))
-                    .accessibilityAddTraits(.isImage)
-                VStack {
-                    Spacer()
+                // Keep the extra guidance below the scene so it cannot cover the part.
+                let layout = previewIsDisplayOnly(model)
+                    ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(ZStackLayout(alignment: .bottom))
+                layout {
+                    STLSceneView(mesh: model.mesh, showsPrintBed: showsPrintBed, overhangs: showOverhangs ? currentOverhangs : nil)
+                        .frame(height: 260)
+                        // Named for VoiceOver from what the caption already shows; never the file's path or name.
+                        .accessibilityElement()
+                        .accessibilityLabel("3D preview")
+                        .accessibilityValue(previewAccessibilityValue(model, overhangsShown: showOverhangs && currentOverhangs != nil))
+                        .accessibilityAddTraits(.isImage)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Label("Drag to orbit · Scroll to zoom", systemImage: "rotate.3d")
@@ -69,6 +72,21 @@ struct ModelPreview: View {
                         if let warning = previewBuildVolumeWarning(model) {
                             Label(warning, systemImage: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.studioWarning)
+                        }
+                        if let notice = previewDisplayOnlyNotice(model) {
+                            Label(notice, systemImage: "eye")
+                                .fixedSize(horizontal: false, vertical: true)
+                            // The usual scale panel requires an editable mesh. Show its advice here without copy actions.
+                            let extent = model.mesh.maximum - model.mesh.minimum
+                            if let warning = scaleWarning(extentMM: extent) {
+                                Label(warning.message, systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.studioWarning)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let advisory = smallPartAdvisory(extentMM: extent) {
+                                Label(advisory, systemImage: "info.circle")
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         if let notice = multipleObjectsNotice(objectCount: model.objectCount) {
                             Label(notice, systemImage: "square.stack.3d.up")
@@ -116,7 +134,7 @@ struct ModelPreview: View {
             }
             isLoading = true
             let worker = Task.detached(priority: .userInitiated) {
-                Result { try loadPreviewModel(from: url) }
+                Result { try loadPreviewModel(from: url, forInspector: true) }
             }
             let result = await worker.value
             guard !Task.isCancelled else { return }
@@ -124,10 +142,12 @@ struct ModelPreview: View {
             case .success(let loaded):
                 model = loaded
                 loadedURL = url
-            case .failure(let error): failure = error.localizedDescription
+                onModelChange?(url, previewModelForTools(loaded), previewIsDisplayOnly(loaded))
+            case .failure(let error):
+                failure = previewFailureMessage(error, url: url)
+                onModelChange?(url, nil, previewExceedsSTLLimit(error, url: url))
             }
             isLoading = false
-            onModelChange?(url, model)
         }
     }
 }
@@ -136,6 +156,63 @@ let unsupportedPreviewMessage = "Preview is available for STL, OBJ and 3MF files
 
 func supportsLocalPreview(_ url: URL) -> Bool {
     ModelFileFormat(url: url) != nil
+}
+
+/// The inspector's preview shows an STL up to this many triangles, display only. The file's 128 MB cap
+/// (`STLMesh.maximumBytes`) still applies, and every tool, saved copy, thumbnail and other format keeps
+/// `STLMesh.maximumTriangles`.
+let previewDisplayMaximumTriangles = 1_000_000
+
+/// Whether a loaded preview is above the tools' limit, so it is shown but never handed to them.
+func previewIsDisplayOnly(_ model: PreviewModel) -> Bool {
+    model.mesh.triangleCount > STLMesh.maximumTriangles
+}
+
+/// What the preview hands the Models tools (`onModelChange`): nil for a display-only model, so no tool, check or saved
+/// copy ever works on more than `STLMesh.maximumTriangles`.
+func previewModelForTools(_ model: PreviewModel?) -> PreviewModel? {
+    guard let model, !previewIsDisplayOnly(model) else { return nil }
+    return model
+}
+
+/// Under a display-only preview: the file is untouched, what the limit applies to, and that it doesn't stop an upload.
+func previewDisplayOnlyNotice(_ model: PreviewModel) -> String? {
+    guard previewIsDisplayOnly(model) else { return nil }
+    return "View only. This STL exceeds the \(STLMesh.maximumTriangles.formatted())-triangle limit for mesh checks and print tools. You can still upload the original file."
+}
+
+func previewExceedsSTLLimit(_ error: Error, url: URL) -> Bool {
+    ModelFileFormat(url: url) == .stl && (error as? STLMesh.ParseError) == .oversized
+}
+
+/// The preview's failure text distinguishes the viewing and upload limits.
+func previewFailureMessage(_ error: Error, url: URL) -> String {
+    if previewExceedsSTLLimit(error, url: url) {
+        return "The original is in your library. Plinth can preview STLs up to \(previewDisplayMaximumTriangles.formatted()) triangles and 128 MB. Slant accepts uploads up to 250 MB without a preview."
+    }
+    return error.localizedDescription
+}
+
+/// Trust the count only for an exact-length binary STL. ASCII, padded and truncated files get no guessed count.
+func binarySTLTriangleCount(header: Data, fileBytes: Int) -> Int? {
+    guard header.count == 84 else { return nil }
+    let count = header.suffix(4).reversed().reduce(0) { $0 * 256 + Int($1) }
+    return count > 0 && fileBytes == 84 + 50 * count ? count : nil
+}
+
+/// A cheap preflight for local library files. No geometry is read. If the header is inconclusive,
+/// the standard bounded parser remains authoritative (including for ASCII and padded files).
+func stlExceedsPrintToolLimit(at url: URL) -> Bool {
+    // URL resource values can still carry a previous size when a file has changed at the same path.
+    guard ModelFileFormat(url: url) == .stl,
+          let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+          let size = (attributes[.size] as? NSNumber)?.intValue else { return false }
+    if size > STLMesh.maximumBytes { return true }
+    guard size > 84 + 50 * STLMesh.maximumTriangles, let file = try? FileHandle(forReadingFrom: url) else { return false }
+    defer { try? file.close() }
+    guard let header = try? file.read(upToCount: 84),
+          let count = binarySTLTriangleCount(header: header, fileBytes: size) else { return false }
+    return count > STLMesh.maximumTriangles
 }
 
 /// Overall dimensions; a file with several placed objects is labelled as the overall layout.
@@ -198,7 +275,7 @@ struct STLMesh: Sendable {
         var errorDescription: String? {
             switch self {
             case .unsupported: return "Local preview supports binary and ASCII STL files."
-            case .oversized: return "This model exceeds the preview limit of 500,000 triangles or 128 MB."
+            case .oversized: return "This model exceeds the 500,000-triangle or 128 MB limit for this operation."
             case .malformed: return "This STL contains incomplete triangles or invalid coordinates."
             case .empty: return "This STL does not contain any triangles."
             }
@@ -219,8 +296,7 @@ struct STLMesh: Sendable {
 
     static func parse(_ data: Data) throws -> STLMesh { try parse(data, maximumTriangles: maximumTriangles) }
 
-    /// The same reader with another triangle limit. Only the replica pipeline passes a higher one, for a generated model
-    /// it simplifies in memory before anything is saved; the library and every other reader keep `maximumTriangles`.
+    /// A higher bound is used only for display in the inspector and for in-memory replica processing before saving.
     static func parse(_ data: Data, maximumTriangles: Int) throws -> STLMesh {
         guard data.count <= maximumBytes else { throw ParseError.oversized }
         var vertices: [Float] = []
