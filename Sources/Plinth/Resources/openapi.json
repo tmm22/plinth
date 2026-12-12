@@ -108,8 +108,24 @@
             "example": "Error message"
           },
           "error": {
-            "type": "string",
-            "description": "Technical error details"
+            "oneOf": [
+              {
+                "type": "string",
+                "description": "Technical error details"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "type": "string"
+                  },
+                  "statusCode": {
+                    "type": "integer"
+                  }
+                }
+              }
+            ],
+            "x-plinth-source": "live"
           }
         },
         "x-plinth-source": "live"
@@ -242,51 +258,78 @@
             "properties": {
               "bodyCount": {
                 "type": "number",
-                "description": "Automatically counted amount of bodies on the build plate. May not be 100% accurate"
+                "description": "Automatically counted amount of bodies on the build plate. May not be 100% accurate",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "imageURL": {
                 "type": "string",
-                "description": "OpenSCAD image generated from the file or manually updated"
+                "description": "OpenSCAD image generated from the file or manually updated",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "printTimeEstimate": {
                 "type": "number",
-                "description": "Estimated time to print in minutes"
+                "description": "Estimated time to print in minutes",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "weight": {
                 "type": "number",
-                "description": "estimated weight in grams"
+                "description": "estimated weight in grams",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "surfaceArea": {
                 "type": "number",
-                "description": "Surface area in square millimeters"
+                "description": "Surface area in square millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "supportRequired": {
                 "type": "boolean",
-                "description": "Internally decided at upload or at time of print"
+                "description": "Internally decided at upload or at time of print",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "supportVolumeEstimate": {
                 "type": "number",
-                "description": "Estimated volume of the part in cubic centimeters"
+                "description": "Estimated volume of the part in cubic centimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "volume": {
                 "type": "number",
-                "description": "Estimated volume in cubic centimeters"
+                "description": "Estimated volume in cubic centimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "x": {
                 "type": "number",
-                "description": "x axis in millimeters"
+                "description": "x axis in millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "y": {
                 "type": "number",
-                "description": "y axis in millimeters"
+                "description": "y axis in millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "z": {
                 "type": "number",
-                "descriptions": "z axis in millimeters. This is the internal vertical direction while printing"
+                "descriptions": "z axis in millimeters. This is the internal vertical direction while printing",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "units": {
                 "type": "object",
                 "description": "Units for metrics. Key is the field name with value as the unit type"
+              },
+              "supportAreaEstimate": {
+                "type": "number",
+                "nullable": true,
+                "x-plinth-source": "live"
               }
             }
           },
@@ -296,34 +339,82 @@
             "properties": {
               "x": {
                 "type": "number",
-                "description": "Width in millimeters"
+                "description": "Width in millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "y": {
                 "type": "number",
-                "description": "Depth in millimeters"
+                "description": "Depth in millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "z": {
                 "type": "number",
-                "description": "Height in millimeters"
+                "description": "Height in millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "weight": {
                 "type": "number",
-                "description": "Estimated weight in grams"
+                "description": "Estimated weight in grams",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "volume": {
                 "type": "number",
-                "description": "Volume in cubic centimeters"
+                "description": "Volume in cubic centimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "surfaceArea": {
                 "type": "number",
-                "description": "Surface area in square millimeters"
+                "description": "Surface area in square millimeters",
+                "nullable": true,
+                "x-plinth-source": "live"
               },
               "imageURL": {
                 "type": "string",
                 "format": "uri",
-                "description": "Preview image generated by OpenSCAD"
+                "description": "Preview image generated by OpenSCAD",
+                "nullable": true,
+                "x-plinth-source": "live"
+              },
+              "bodyCount": {
+                "type": "number",
+                "x-plinth-source": "live",
+                "nullable": true
+              },
+              "printTimeEstimate": {
+                "type": "number",
+                "x-plinth-source": "live",
+                "nullable": true
+              },
+              "supportRequired": {
+                "type": "boolean",
+                "x-plinth-source": "live",
+                "nullable": true
+              },
+              "supportVolumeEstimate": {
+                "type": "number",
+                "x-plinth-source": "live",
+                "nullable": true
+              },
+              "supportAreaEstimate": {
+                "type": "number",
+                "x-plinth-source": "live",
+                "nullable": true
+              },
+              "units": {
+                "type": "object",
+                "x-plinth-source": "live"
               }
             }
+          },
+          "creatorId": {
+            "type": "string",
+            "format": "uuid",
+            "x-plinth-source": "live"
           }
         }
       },
@@ -457,7 +548,8 @@
               "SHIPPED",
               "CANCELLED"
             ],
-            "description": "DRAFT: not yet processed. SUBMITTED: paid and waiting to print. PRINTING: in production. SHIPPED: with the carrier. CANCELLED: cancelled before shipping"
+            "description": "DRAFT: not yet processed. SUBMITTED: paid and waiting to print. PRINTING: in production. SHIPPED: with the carrier. CANCELLED: cancelled. Live (12 Dec 2026), a cancelled order can still have fulfillment.status SHIPPED and tracking numbers. Neither field confirms a refund.",
+            "x-plinth-source": "live"
           },
           "platformId": {
             "type": "string",
@@ -1218,7 +1310,8 @@
             "type": "string",
             "format": "date-time"
           }
-        }
+        },
+        "nullable": true
       },
       "OrderTotals": {
         "type": "object",
@@ -4108,7 +4201,36 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiResponse"
+                  "type": "object",
+                  "required": [
+                    "success"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "user": {
+                          "type": "object"
+                        },
+                        "summary": {
+                          "type": "object"
+                        },
+                        "apiKeys": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "x-plinth-source": "live"
                 }
               }
             },

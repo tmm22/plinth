@@ -135,4 +135,51 @@ final class OpenAPISnapshotTests: XCTestCase {
         let endDate = try XCTUnwrap((get["parameters"] as? [[String: Any]])?.first { $0["name"] as? String == "endDate" })
         XCTAssertEqual((endDate["schema"] as? [String: Any])?["format"] as? String, "date")
     }
+
+    /// Both clients use the same URL builder. In particular the custom webhook has a different server from
+    /// every other operation. Compare real URLs with the effective server, including any future overrides.
+    func testSlantURLsUseEachOperationsServer() throws {
+        let spec = try document("openapi")
+        let paths = try XCTUnwrap(spec["paths"] as? [String: [String: Any]])
+        for endpoint in EndpointCatalog.load() {
+            let item = try XCTUnwrap(paths[endpoint.path])
+            let operation = try XCTUnwrap(item[endpoint.method.lowercased()] as? [String: Any])
+            let servers = try XCTUnwrap((operation["servers"] ?? item["servers"] ?? spec["servers"]) as? [[String: Any]])
+            let server = try XCTUnwrap(servers.first?["url"] as? String)
+            let path = endpoint.parameters.filter { $0.location == "path" }.reduce(endpoint.path) {
+                $0.replacingOccurrences(of: "{\($1.name)}", with: "sample")
+            }
+            XCTAssertFalse(path.contains("{"), endpoint.id)
+            XCTAssertEqual(slantAPIURL(path: path, query: [:])?.absoluteString, server + path, endpoint.id)
+        }
+    }
+
+    /// Keep the exception explicit. If a future snapshot drops an operation, leaving it in our catalogue
+    /// with a tag mustn't silently turn another guided feature into a docs-only integration.
+    func testOnlyUploadFromURLReliesOnADocsOnlyRoute() throws {
+        let studio = try operations(document("openapi"))
+        let upstream = try operations(document("slant-openapi-upstream"))
+        XCTAssertEqual(studio.subtracting(upstream), ["POST /files"])
+    }
+
+    /// Slant's live replies can contain null measurements even though its published File schema disallows
+    /// them. These are also the fields the Workbench shows for confirm-upload's filePlaceholder.
+    func testUnmeasuredFileInBothSlantMetricFormats() throws {
+        let schemas = try XCTUnwrap((document("openapi")["components"] as? [String: Any])?["schemas"] as? [String: [String: Any]])
+        let file = try XCTUnwrap(schemas["File"]?["properties"] as? [String: [String: Any]])
+        let nulls = ["bodyCount", "imageURL", "printTimeEstimate", "weight", "surfaceArea", "supportRequired",
+                     "supportAreaEstimate", "supportVolumeEstimate", "volume", "x", "y", "z"]
+        for name in ["metrics", "STLMetrics"] {
+            let fields = try XCTUnwrap(file[name]?["properties"] as? [String: [String: Any]])
+            var metrics: [String: Any] = ["units": ["dimensions": "mm"]]
+            for key in nulls {
+                XCTAssertEqual(fields[key]?["nullable"] as? Bool, true, "\(name).\(key)")
+                metrics[key] = NSNull()
+            }
+            let record = Record(values: [name: metrics])
+            XCTAssertTrue(metricsAwaitingAnalysis(record.metrics))
+            XCTAssertTrue(usableMetricEntries(record.metrics).isEmpty)
+            XCTAssertNoThrow(try validateJSON(metrics, schema: XCTUnwrap(file[name])))
+        }
+    }
 }
