@@ -171,6 +171,9 @@ final class OpenAPISnapshotTests: XCTestCase {
                      "supportAreaEstimate", "supportVolumeEstimate", "volume", "x", "y", "z"]
         for name in ["metrics", "STLMetrics"] {
             let fields = try XCTUnwrap(file[name]?["properties"] as? [String: [String: Any]])
+            // Slant's upstream metrics.z spells the OpenAPI keyword “descriptions”, invalid in 3.0.3.
+            XCTAssertNil(fields["z"]?["descriptions"])
+            XCTAssertNotNil(fields["z"]?["description"] as? String)
             var metrics: [String: Any] = ["units": ["dimensions": "mm"]]
             for key in nulls {
                 XCTAssertEqual(fields[key]?["nullable"] as? Bool, true, "\(name).\(key)")

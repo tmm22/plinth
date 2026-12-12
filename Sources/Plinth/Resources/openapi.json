@@ -318,9 +318,9 @@
               },
               "z": {
                 "type": "number",
-                "descriptions": "z axis in millimeters. This is the internal vertical direction while printing",
                 "nullable": true,
-                "x-plinth-source": "live"
+                "x-plinth-source": "live",
+                "description": "Z axis in millimetres, the vertical direction during printing. Live (12 Dec 2026), units.dimensions was mm for all three axes."
               },
               "units": {
                 "type": "object",
