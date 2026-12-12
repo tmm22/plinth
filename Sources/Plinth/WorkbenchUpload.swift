@@ -42,7 +42,7 @@ enum WorkbenchUpload: String {
         if self == .direct {
             guard let placeholder = reply["filePlaceholder"] as? [String: Any],
                   uploadPlaceholderFileID(placeholder) != nil else {
-                throw StudioError("Slant didn’t identify the file for this upload. Plinth can’t check the storage link.")
+                throw StudioError("Slant didn’t identify the file for this upload. Slant may have created a placeholder. Send is locked and Plinth has hidden the storage link.")
             }
             try uploadPlaceholderGuard(placeholder, protectedFiles: protectedFiles, replacing: nil)
         } else if uploadedFileID(reply) == nil {
@@ -55,4 +55,30 @@ enum WorkbenchUpload: String {
         guard self == .confirm, let placeholder = (body as? [String: Any])?["filePlaceholder"] as? [String: Any] else { return nil }
         return uploadPlaceholderFileID(placeholder)
     }
+}
+
+/// A refused confirmation says nothing about the separate storage PUT. Always forget links to the
+/// placeholder, including after a 4xx. Only the review sheet receives the model names.
+func workbenchConfirmFailureNote(_ error: Error, body: Any?, unlink: (String) -> String?) -> String {
+    let note = WorkbenchUpload.confirm.unconfirmedFileID(body).flatMap(unlink)
+    let cause: String
+    if case .http(let status, _, _, _)? = error as? APIError, orderMutationErrorProvesNoEffect(error, method: "POST") {
+        cause = "Slant refused confirmation (HTTP \(status)). \(friendlyAPIMessage(error))"
+    } else {
+        cause = "\(slantUnclearReplyCause(error)). Check the file in Models before trying again."
+    }
+    return [cause, "The storage upload may already have changed the file.", note].compactMap { $0 }.joined(separator: " ")
+}
+
+func workbenchUnlinkedNote(modelNames: [String], saved: Bool) -> String? {
+    var parts: [String] = []
+    if !modelNames.isEmpty {
+        let names = modelNames.prefix(3).map { "“\($0)”" }.joined(separator: ", ")
+        let more = modelNames.count > 3 ? " and \(modelNames.count - 3) more" : ""
+        parts.append("Plinth unlinked \(names)\(more). Upload each affected model again before using it in an order.")
+    }
+    if !saved {
+        parts.append("Plinth couldn’t save your library. Old links may return when you reopen Plinth. Check that your Mac has free disk space.")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " ")
 }

@@ -560,7 +560,10 @@ struct EndpointView: View {
                     if let name = try upload.nameToCheck(request.body) {
                         mutationNote = nil
                         guard let result = await store.checkUploadName(name, retryHint: "Go back and review the request again.",
-                                                                     onFailure: { mutationNote = $0 }) else { return }
+                                                                     onFailure: { mutationNote = $0 }) else {
+                            if mutationNote == nil { mutationNote = "The file check couldn’t start. Wait for other requests to finish." }
+                            return
+                        }
                         if case .conflict(let existing, let suggested) = result.check {
                             mutationNote = "Nothing was uploaded. Your Slant files already include “\(existing)”. Go back and use a different name such as “\(suggested)”, or replace the file in Models."
                             return
@@ -571,6 +574,7 @@ struct EndpointView: View {
                 guard !Task.isCancelled, confirming else { return }
             }
             var wrote = false
+            var uploadNote: String?
             var draftAttempt = DraftCreateAttempt.notSent
             let isOpenSCAD = request.endpoint.path == "/files/openScad"
             let openSCAD = PersonalisationSession.shared
@@ -580,8 +584,6 @@ struct EndpointView: View {
             var sheetFailure: Error?
             let fromSheet = request.endpoint.method != "GET"
             let attemptDate = Date()
-            // The confirmed reply, for the guided screens' bookkeeping (`applyGuidedBookkeeping`).
-            var replyObject: [String: Any] = [:]
             let ran = await store.run(request.endpoint.title, handlesError: { error in
                 guard fromSheet else { return false }
                 sheetFailure = error
@@ -606,8 +608,10 @@ struct EndpointView: View {
                     store.noteBackgroundRateLimit(from: response)
                     try upload?.checkReply(responseObject(response), protectedFiles: protectedFiles)
                 } catch {
-                    if let id = upload?.unconfirmedFileID(request.body), !orderMutationErrorProvesNoEffect(error, method: "POST") {
-                        store.noteUnconfirmedWorkbenchFile(id)
+                    if upload == .confirm {
+                        uploadNote = workbenchConfirmFailureNote(error, body: request.body) { id in
+                            store.noteUnconfirmedWorkbenchFile(id)
+                        }
                     }
                     draftAttempt = .failed(error)
                     openSCADFailure = error
@@ -627,11 +631,17 @@ struct EndpointView: View {
                     draftAttempt = .succeeded
                 }
                 wrote = true
+                let replyObject = isOpenSCAD ? [:] : responseObject(response)
+                // File bookkeeping must survive a cancelled view task after a successful send.
+                if let id = upload?.unconfirmedFileID(request.body), id != uploadedFileID(replyObject) {
+                    let note = store.noteUnconfirmedWorkbenchFile(id)
+                    uploadNote = ["Slant confirmed a different file. Check both files in Models.", note].compactMap { $0 }.joined(separator: " ")
+                }
+                applyFileBookkeeping(after: request, reply: replyObject)
                 // As Personalise: the reply's own hourly limit sets Plinth's OpenSCAD cap.
                 if isOpenSCAD { openSCAD.quota.noteSlantLimit(rateLimitInfo(from: response.headers), now: Date()) }
                 guard !Task.isCancelled else { return }
                 responseData = response.data; responseStatus = response.statusCode
-                if !isOpenSCAD { replyObject = responseObject(response) }
                 if isOpenSCAD {
                     responseText = "STL generated successfully · \(ByteCountFormatter.string(fromByteCount: Int64(response.data.count), countStyle: .file))\nSave the STL or import it into your model library."
                 } else {
@@ -660,12 +670,14 @@ struct EndpointView: View {
             }
             guard !Task.isCancelled else { return }
             if ran, wrote {
-                await applyGuidedBookkeeping(after: request, reply: replyObject)
+                await applyGuidedBookkeeping(after: request)
                 mutationSucceeded = true
-                dismissConfirm()
+                if let uploadNote { mutationNote = uploadNote } else { dismissConfirm() }
             } else if let sheetFailure {
                 // Send stays locked once the request was sent (`mutationAttempted`), whichever way it failed.
-                if sheetFailure is UploadWouldOverwriteExistingFile || (upload == .direct && sheetFailure is StudioError) {
+                if let uploadNote {
+                    mutationNote = uploadNote
+                } else if sheetFailure is UploadWouldOverwriteExistingFile || (upload == .direct && sheetFailure is StudioError) {
                     mutationNote = sheetFailure.localizedDescription
                 } else {
                     mutationNote = workbenchSendFailureNote(sheetFailure, method: request.endpoint.method, sent: mutationAttempted)
@@ -673,10 +685,7 @@ struct EndpointView: View {
             }
         }
     }
-    /// What the guided screens do after the same write succeeds, so Settings and Models stay in step. `reply` is
-    /// Slant's reply (its `data` object), empty when it had none.
-    func applyGuidedBookkeeping(after request: PreparedRequest, reply: [String: Any]) async {
-        let platformID = workbenchPathParameter(request.path, after: "/platforms/")
+    func applyFileBookkeeping(after request: PreparedRequest, reply: [String: Any]) {
         // As Models: a file that may now hold another model keeps no library link; a deleted one leaves the list.
         switch workbenchFileBookkeeping(endpointID: request.endpoint.id, path: request.path, reply: reply) {
         case .contentsChanged(let fileID):
@@ -688,6 +697,10 @@ struct EndpointView: View {
         case .none:
             break
         }
+    }
+    /// Keep Settings in step with confirmed platform changes.
+    func applyGuidedBookkeeping(after request: PreparedRequest) async {
+        let platformID = workbenchPathParameter(request.path, after: "/platforms/")
         // A new secret this reply may not show: Show and Copy go until a read shows it (the reload below clears it).
         if workbenchSetsWebhookSecret(endpointID: request.endpoint.id, body: request.body) {
             store.markWebhookSecretUncertain(platformID: platformID)
@@ -804,7 +817,7 @@ func workbenchSecretChangeMayHaveHappened(endpointID: String, body: Any?, error:
     workbenchSetsWebhookSecret(endpointID: endpointID, body: body) && webhookSecretMayHaveChanged(after: error)
 }
 
-/// What a confirmed Workbench file write means for the library (`applyGuidedBookkeeping`).
+/// What a confirmed Workbench file write means for the library (`applyFileBookkeeping`).
 enum WorkbenchFileBookkeeping: Equatable {
     /// `POST /files` or `confirm-upload` stored a model in this file (Slant keeps one file per owner and name, so it
     /// may be a file library models are linked to).
@@ -1056,10 +1069,9 @@ func jsonNumberIsExactInteger(_ number: NSNumber) -> Bool {
     return !(number is NSDecimalNumber) || number.decimalValue == Decimal(integer)
 }
 
-func validateJSON(_ value: Any, schema: [String: Any], path: String = "body", opaquePaths: Set<String> = [],
-                  checksTypes: Bool = true) throws {
-    if checksTypes, let problem = workbenchJSONTypeProblem(value, schema: schema) { throw StudioError("\(path) \(problem)") }
-    let childrenCheckTypes = checksTypes && !opaquePaths.contains(path)
+func validateJSON(_ value: Any, schema: [String: Any], path: String = "body", opaquePaths: Set<String> = []) throws {
+    if let problem = workbenchJSONTypeProblem(value, schema: schema) { throw StudioError("\(path) \(problem)") }
+    if opaquePaths.contains(path) { return }
     if let object = value as? [String: Any] {
         for name in schema["required"] as? [String] ?? [] {
             guard let field = object[name], !(field is NSNull) else { throw StudioError("\(path).\(name) is required.") }
@@ -1070,12 +1082,12 @@ func validateJSON(_ value: Any, schema: [String: Any], path: String = "body", op
         }
         for (key, child) in schema["properties"] as? [String: [String: Any]] ?? [:] {
             if let field = object[key] {
-                try validateJSON(field, schema: child, path: "\(path).\(key)", opaquePaths: opaquePaths, checksTypes: childrenCheckTypes)
+                try validateJSON(field, schema: child, path: "\(path).\(key)", opaquePaths: opaquePaths)
             }
         }
     } else if let array = value as? [Any], let child = schema["items"] as? [String: Any] {
         for (index, item) in array.enumerated() {
-            try validateJSON(item, schema: child, path: "\(path)[\(index)]", opaquePaths: opaquePaths, checksTypes: childrenCheckTypes)
+            try validateJSON(item, schema: child, path: "\(path)[\(index)]", opaquePaths: opaquePaths)
         }
     }
     if let string = value as? String {

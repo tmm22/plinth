@@ -385,14 +385,21 @@ struct ShopFollowUpGroups: Equatable {
     var notImported: [ShopFollowUpEntry] = []
     /// Orders with tracking that were marked done in the shop this session (and so are left out above).
     var doneCount = 0
+    var cancelledCount = 0
+
+    var cancellationNotice: String? {
+        guard cancelledCount > 0 else { return nil }
+        let orders = cancelledCount == 1 ? "1 cancelled order" : "\(cancelledCount) cancelled orders"
+        return "Plinth left out \(orders) with tracking."
+    }
 }
 
 /// Every ID the order goes by: `publicId` and `id`, on the record and on an `order` envelope inside it, trimmed and
-/// without blanks (numbers as Slant sent them). Never a `name`, which two orders may share.
+/// compared without case (as for Slant's public ID lookup). Never a name, which two orders may share.
 func shopFollowUpOrderIDs(_ record: Record) -> Set<String> {
     let order = Record(values: orderObject(record.values))
     return Set([record.string("publicId"), record.string("id"), order.string("publicId"), order.string("id")]
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }.filter { !$0.isEmpty })
 }
 
 /// Whether Slant's own status says cancelled (either spelling, any case, padded), on the record or an `order`
@@ -404,11 +411,11 @@ func shopFollowUpRecordIsCancelled(_ record: Record) -> Bool {
 /// The IDs of every order some copy in `records` shows as cancelled, widened to every ID any copy sharing one of them
 /// goes by (the loaded list and the recent read may name the same order by `publicId` in one copy and `id` in another).
 /// Slant keeps a cancelled order's shipping record and tracking (read-only GETs, 12 Dec 2026: CANCELLED with
-/// `fulfillment.status` SHIPPED), and a cancelled order never comes back, so one cancelled copy, with or without
+/// `fulfillment.status` SHIPPED), so for shop updates one cancelled copy, with or without
 /// tracking, outweighs any other copy, however it reads.
-func shopFollowUpCancelledOrderIDs(_ records: [Record]) -> Set<String> {
+func shopFollowUpCancelledOrderIDs(_ records: [Record], known: Set<String> = []) -> Set<String> {
     let idSets = records.map(shopFollowUpOrderIDs)
-    var cancelled = Set<String>()
+    var cancelled = known
     for (record, ids) in zip(records, idSets) where shopFollowUpRecordIsCancelled(record) { cancelled.formUnion(ids) }
     guard !cancelled.isEmpty else { return [] }
     var grew = true
@@ -427,19 +434,25 @@ func shopFollowUpCancelledOrderIDs(_ records: [Record]) -> Set<String> {
 /// Cancelled orders are left out (`shopFollowUpCancelledOrderIDs`), even when another copy of the order reads shipped
 /// or only that copy has tracking: there is nothing to send to the shop for them. Each order is listed once, under any
 /// of its IDs. The Orders list, the detail and Export Orders still show them.
-func shopFollowUpGroups(_ records: [Record], done: Set<String>, showDone: Bool = false) -> ShopFollowUpGroups {
-    let cancelled = shopFollowUpCancelledOrderIDs(records)
+func shopFollowUpGroups(_ records: [Record], done: Set<String>, showDone: Bool = false,
+                        knownCancelled: Set<String> = []) -> ShopFollowUpGroups {
+    let cancelled = shopFollowUpCancelledOrderIDs(records, known: knownCancelled)
+    var groups = ShopFollowUpGroups()
+    var counted = Set<String>()
     let entries = records.enumerated().compactMap { offset, record -> (Int, ShopFollowUpEntry, Set<String>)? in
         let ids = shopFollowUpOrderIDs(record)
-        guard ids.isDisjoint(with: cancelled), !shopFollowUpRecordIsCancelled(record),
-              let entry = shopFollowUpEntry(record) else { return nil }
+        guard let entry = shopFollowUpEntry(record) else { return nil }
+        if !ids.isDisjoint(with: cancelled) || shopFollowUpRecordIsCancelled(record) {
+            if ids.isDisjoint(with: counted) { groups.cancelledCount += 1 }
+            counted.formUnion(ids)
+            return nil
+        }
         return (offset, entry, ids)
     }
         .sorted { lhs, rhs in
             let left = lhs.1.created ?? orderMissingDateSortKey, right = rhs.1.created ?? orderMissingDateSortKey
             return left != right ? left > right : lhs.0 < rhs.0
         }
-    var groups = ShopFollowUpGroups()
     var listed = Set<String>()
     for (_, entry, ids) in entries {
         let keys = ids.union([entry.id])
@@ -616,11 +629,14 @@ func shopFollowUpListLimitText(statusFilter: String?, datesFiltered: Bool, searc
 
 /// The empty sheet's description: never blames Slant for orders the list's filter or search left out.
 func shopFollowUpEmptyText(doneCount: Int, listLimit: String?, reading: Bool, recent: RecentOrdersRead?,
-                           dateText: (Date) -> String = recentOrdersDateText) -> String {
+                           cancelledCount: Int = 0, dateText: (Date) -> String = recentOrdersDateText) -> String {
     if doneCount > 0 {
         return "Every listed order with tracking is marked Added to Shop. Show marked orders lists them again."
     }
     if reading { return "Loading your recent orders from Slant…" }
+    if cancelledCount > 0, recent?.finished == true {
+        return "Only cancelled orders have tracking in these results."
+    }
     if let recent, recent.finished {
         return "No order in your Orders list, or in \(recentOrdersReachText(recent, dateText: dateText)), has tracking from Slant yet. Check again later."
     }
@@ -632,6 +648,8 @@ func shopFollowUpEmptyText(doneCount: Int, listLimit: String?, reading: Bool, re
     if let listLimit {
         parts.append(listLimit)
         parts.append("Load Recent Orders adds your newest orders on Slant.")
+    } else if cancelledCount > 0 {
+        parts.append("Only cancelled orders have tracking in the loaded list. Refresh Orders later to check again.")
     } else {
         parts.append(recent == nil
             ? "No order in your Orders list has tracking from Slant yet. Refresh Orders later to check again."
@@ -683,6 +701,8 @@ struct ShopFollowUpSheet: View {
     /// Recent orders of every status and platform (RecentOrders.swift): this sheet's memory only, never in
     /// `store.orders`. Read as the sheet opens while the Orders list is filtered or searched, or on Load Recent Orders.
     @State private var recentRead: RecentOrdersRead?
+    // A partial Load Again must not bring a known cancellation back as a shipment from the loaded list.
+    @State private var cancelledIDs: Set<String> = []
     @State private var recentReading = false
     @State private var recentTask: Task<Void, Never>?
     /// Bumped when the sheet closes, so a reply that arrives afterwards is ignored.
@@ -693,7 +713,8 @@ struct ShopFollowUpSheet: View {
     private var sourceOrders: [Record] { store.orders + (recentRead?.orders(forKey: store.apiKey) ?? []) }
 
     var body: some View {
-        let groups = shopFollowUpGroups(sourceOrders, done: store.shopFollowUpDoneIDs, showDone: showDone)
+        let groups = shopFollowUpGroups(sourceOrders, done: store.shopFollowUpDoneIDs, showDone: showDone,
+                                        knownCancelled: recentRead?.accountKey == store.apiKey ? cancelledIDs : [])
         let listed = groups.imported + groups.notImported
         let shopifyCount = shopifyTrackingCSVRows(listed.filter { !store.shopFollowUpDoneIDs.contains($0.id) }).count
         VStack(alignment: .leading, spacing: 12) {
@@ -712,18 +733,21 @@ struct ShopFollowUpSheet: View {
                             .help("Read your \(recentOrdersMaxPages * recentOrdersPageSize) newest orders on Slant, every status and platform, for this sheet only. Read-only: the Orders list doesn’t change.")
                     }
                 }
+                if let notice = groups.cancellationNotice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if listed.isEmpty {
                 ContentUnavailableView {
-                    Label(groups.doneCount > 0 ? "All orders added to your shop" : "No tracking yet", systemImage: "shippingbox")
+                    Label(groups.doneCount > 0 ? "All orders added to your shop" : "No tracking to add", systemImage: "shippingbox")
                 } description: {
                     Text(shopFollowUpEmptyText(
                         doneCount: groups.doneCount,
                         listLimit: shopFollowUpListLimitText(statusFilter: store.orderFilter.status,
                                                              datesFiltered: store.orderFilter.startDate != nil || store.orderFilter.endDate != nil,
                                                              searchActive: store.orderSearchActive),
-                        reading: recentReading, recent: recentRead))
+                        reading: recentReading, recent: recentRead, cancelledCount: groups.cancelledCount))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -736,12 +760,13 @@ struct ShopFollowUpSheet: View {
                     }
                 }
                 .frame(minHeight: 240)
+                .disabled(recentReading)
             }
             HStack {
                 Button("Export Shopify Tracking CSV…") {
                     exportError = store.exportShopifyTrackingCSV(listed.filter { !store.shopFollowUpDoneIDs.contains($0.id) })
                 }
-                .disabled(shopifyCount == 0)
+                .disabled(recentReading || shopifyCount == 0)
                 .help(shopifyCount == 0
                       ? "No imported Shopify orders with tracking are listed"
                       : "Order name, tracking number and company for a Shopify bulk-fulfilment app")
@@ -756,7 +781,7 @@ struct ShopFollowUpSheet: View {
                         guard let shop = shopify.shop, !candidates.isEmpty else { return }
                         shopifySend = ShopifyTrackingSession(shop: shop, candidates: candidates)
                     }
-                        .disabled(candidates.isEmpty || shopify.busy)
+                        .disabled(recentReading || candidates.isEmpty || shopify.busy)
                         .help(candidates.isEmpty
                               ? "No imported Shopify orders with tracking are waiting"
                               : "Review, then add this tracking to the orders in \(shopify.shop ?? "your store")")
@@ -789,6 +814,7 @@ struct ShopFollowUpSheet: View {
             recentTask?.cancel()
             recentTask = nil
             recentRead = nil
+            cancelledIDs = []
             recentReading = false
         }
         .sheet(item: $shopifySend) { session in
@@ -807,7 +833,11 @@ struct ShopFollowUpSheet: View {
             guard generation == recentGeneration else { return }
             recentReading = false
             recentTask = nil
-            if let read { recentRead = read }
+            if let read {
+                let known = recentRead?.accountKey == store.apiKey ? cancelledIDs : []
+                cancelledIDs = shopFollowUpCancelledOrderIDs(store.orders + read.orders(forKey: store.apiKey), known: known)
+                recentRead = read
+            }
         }
     }
 

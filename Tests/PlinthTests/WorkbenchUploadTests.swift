@@ -2,9 +2,13 @@ import XCTest
 @testable import Plinth
 
 final class WorkbenchUploadTests: XCTestCase {
-    func testEveryListedFileNeedsAUsableName() {
+    func testEveryListedFileNeedsAStringName() {
         let good = ["name": "Hook"]
-        for bad in [["name": "  \n "], ["fileName": "Clip"], ["name": NSNull()], ["name": 1]] as [[String: Any]] {
+        let blank = ["name": "  \n ", "publicFileServiceId": "protected"]
+        XCTAssertTrue(slantFileNamePageIsReadable(["data": [good, blank]]))
+        XCTAssertNil(slantUploadNameConflict(name: "Clip", files: [Record(values: blank)]))
+        XCTAssertNotNil(uploadProtectedFiles([Record(values: blank)])["protected"])
+        for bad in [["fileName": "Clip"], ["name": NSNull()], ["name": 1]] as [[String: Any]] {
             XCTAssertFalse(slantFileNamePageIsReadable(["data": [good, bad]]))
             XCTAssertFalse(slantFileNamePageIsReadable(["data": ["files": [bad, good]]]))
         }
@@ -43,6 +47,26 @@ final class WorkbenchUploadTests: XCTestCase {
         }
     }
 
+    func testConfirmFailuresIncludeRefusalsAfterAManualPUT() {
+        let body = ["filePlaceholder": ["publicFileServiceId": " original "]]
+        let refusal = APIError.http(status: 422, body: "", retryAfter: nil, rateLimitReset: nil)
+        let errors: [Error] = [refusal, URLError(.timedOut), StudioError("No ID")]
+        for error in errors {
+            var cleared: [String] = []
+            let note = workbenchConfirmFailureNote(error, body: body) {
+                cleared.append($0)
+                return workbenchUnlinkedNote(modelNames: ["Clip", "Hook"], saved: false)
+            }
+            XCTAssertEqual(cleared, ["original"])
+            for word in ["Clip", "Hook", "storage upload", "free disk space", "Old links"] {
+                XCTAssertTrue(note.contains(word), note)
+            }
+            XCTAssertFalse(note.contains("nothing changed"))
+        }
+        XCTAssertNil(workbenchUnlinkedNote(modelNames: [], saved: true))
+        XCTAssertFalse(activityDetail(for: UploadWouldOverwriteExistingFile(fileID: "f", fileName: "Private")).contains("Private"))
+    }
+
     func testTheCheckRunsBeforeSendingAndTheGuardBeforeDisplayingTheLink() throws {
         let source = try SourceCheck.file("APIWorkbenchView.swift")
         let send = try SourceCheck.body(of: "func execute(_ request: PreparedRequest)", in: source)
@@ -55,7 +79,10 @@ final class WorkbenchUploadTests: XCTestCase {
                           "protect the fresh file list and library links")
         assertSourceOrder(send, "try upload?.checkReply(responseObject(response), protectedFiles: protectedFiles)",
                           before: "wrote = true", "a protected storage link never reaches the response view")
-        assertSourceContains(send, "store.noteUnconfirmedWorkbenchFile(id)", "a lost confirm can leave a linked file changed")
+        assertSourceContains(send, "if upload == .confirm { uploadNote = workbenchConfirmFailureNote(error, body: request.body) { id in store.noteUnconfirmedWorkbenchFile(id)",
+                             "even a refused confirm can leave a linked file changed")
+        assertSourceOrder(send, "applyFileBookkeeping(after: request, reply: replyObject)", before: "guard !Task.isCancelled else { return } responseData = response.data",
+                          "a confirmed file is unlinked before presenting its response")
         assertSourceCount(send, post, 1, "no automatic retry")
     }
 }

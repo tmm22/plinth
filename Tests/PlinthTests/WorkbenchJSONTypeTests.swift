@@ -130,6 +130,7 @@ final class WorkbenchJSONTypeTests: XCTestCase {
 
     func testConfirmUploadSendsSlantsPlaceholderWhateverItsFieldsLookLike() throws {
         XCTAssertNoThrow(try validate(placeholder, "POST /files/confirm-upload"))
+        XCTAssertNoThrow(try validate(#"{"filePlaceholder":{"type":"STL"}}"#, "POST /files/confirm-upload"))
         // Without the exemption the spec's `File` types would refuse it, so the exemption is what lets it through.
         XCTAssertThrowsError(try validateJSON(json(placeholder), schema: bodySchema("POST /files/confirm-upload")))
         XCTAssertNoThrow(try validate(#"{"filePlaceholder": {}}"#, "POST /files/confirm-upload"))

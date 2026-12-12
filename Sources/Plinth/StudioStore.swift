@@ -1841,7 +1841,7 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
                 guard generation == connectGeneration else { throw StudioError("The Slant account changed while checking.") }
                 noteRateLimit(from: response)
                 guard slantFileNamePageIsReadable(response.json) else {
-                    throw APIError.invalidResponse("Slant’s reply didn’t list your files’ names.")
+                    throw APIError.invalidResponse("Plinth couldn’t read a name for every file in Slant’s reply.")
                 }
                 let rows = responseRecords(response)
                 listed.append(contentsOf: rows)
@@ -2397,9 +2397,10 @@ func plaBlackFilamentID(in filaments: [Record]) -> String? {
     }
     /// A manual storage PUT can have changed the file before the Workbench sends confirm-upload. When Slant
     /// doesn't confirm it, discard any links and stale estimate for the placeholder's own public ID only.
-    func noteUnconfirmedWorkbenchFile(_ id: String) {
+    func noteUnconfirmedWorkbenchFile(_ id: String) -> String? {
         let names = clearLinks(toFileIDs: [id], alsoUnlinking: nil)
-        if !names.isEmpty || !libraryCarriedEntries.isEmpty { saveModels() }
+        let saved = (names.isEmpty && libraryCarriedEntries.isEmpty) || saveModels()
+        return workbenchUnlinkedNote(modelNames: names, saved: saved)
     }
     /// After Slant confirmed that `fileID` now holds a model uploaded from outside the library (Upload from URL, or a
     /// Workbench `POST /files` or `confirm-upload`): Slant keeps one file per owner and name, so no library model (or
@@ -2603,6 +2604,7 @@ func runFailureOffersRetry(_ error: Error, retryable: Bool) -> Bool {
 let slantRequestFailedSeeActivityMessage =
     "Slant couldn’t complete that request. To see the details, turn on Settings › Advanced › Show developer tools, then open Activity."
 func activityDetail(for error: Error) -> String {
+    if error is UploadWouldOverwriteExistingFile { return "The upload would overwrite an existing Slant file." }
     if let api = error as? APIError { return api.activityDetail }
     return friendlyAPIMessage(error)
 }
@@ -2863,10 +2865,8 @@ func slantFileNamePageIsReadable(_ json: Any?) -> Bool {
     if let list = root["data"] as? [Any] { rows = list }
     else if let data = root["data"] as? [String: Any], let list = data["files"] as? [Any] { rows = list }
     else { return false }
-    return rows.allSatisfy { row in
-        guard let name = (row as? [String: Any])?["name"] as? String else { return false }
-        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    // A blank string can’t match an upload (which needs a non-blank name). Its ID is still protected.
+    return rows.allSatisfy { ($0 as? [String: Any])?["name"] is String }
 }
 
 /// The most pages of 100 the same-name check reads (5,000 files).

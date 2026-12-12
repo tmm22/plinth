@@ -103,6 +103,24 @@ final class ShopFollowUpCancelledTests: XCTestCase {
         XCTAssertTrue(listedIDs([stale, padded]).isEmpty)
     }
 
+    func testExplainsHiddenTrackingAndKeepsCancellationsAcrossPartialReads() throws {
+        let stale = record(order(publicId: "SLANT_A", status: "SHIPPED", tracking: ["one"]))
+        let cancelled = record(order(publicId: "slant_a", status: "CANCELLED", tracking: ["one"]))
+        let other = record(order(publicId: "SLANT_B", status: "CANCELLED", tracking: ["two"]))
+        let draft = record(order(publicId: "SLANT_C", status: "CANCELLED"))
+        let records = [stale, cancelled, other, draft]
+        let groups = shopFollowUpGroups(records, done: [])
+        XCTAssertTrue(groups.notImported.isEmpty)
+        XCTAssertEqual(groups.cancelledCount, 2)
+        XCTAssertTrue(try XCTUnwrap(groups.cancellationNotice).contains("2 cancelled orders"))
+        let empty = shopFollowUpEmptyText(doneCount: 0, listLimit: nil, reading: false, recent: nil, cancelledCount: 2)
+        XCTAssertTrue(empty.contains("Only cancelled orders"))
+        let later = shopFollowUpGroups([stale], done: [], knownCancelled: shopFollowUpCancelledOrderIDs(records))
+        XCTAssertTrue(later.notImported.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(later.cancellationNotice).contains("1 cancelled order with tracking"))
+        XCTAssertNil(shopFollowUpGroups([stale, draft], done: []).cancellationNotice)
+    }
+
     func testANumericIDTiesCopiesToo() {
         let cancelled = record(["id": 9_001, "status": "CANCELLED"])
         let stale = record(["id": "9001", "status": "SHIPPED", "fulfillment": ["trackingNumbers": ["LONE6"]]])

@@ -320,7 +320,7 @@
                 "type": "number",
                 "nullable": true,
                 "x-plinth-source": "live",
-                "description": "Z axis in millimetres, the vertical direction during printing. Live (12 Dec 2026), units.dimensions was mm for all three axes."
+                "description": "z axis in millimeters. This is the internal vertical direction while printing. Live (12 Dec 2026), units.dimensions was mm for all three axes."
               },
               "units": {
                 "type": "object",
@@ -548,7 +548,7 @@
               "SHIPPED",
               "CANCELLED"
             ],
-            "description": "DRAFT: not yet processed. SUBMITTED: paid and waiting to print. PRINTING: in production. SHIPPED: with the carrier. CANCELLED: cancelled. Live (12 Dec 2026), a cancelled order can still have fulfillment.status SHIPPED and tracking numbers. Neither field confirms a refund.",
+            "description": "DRAFT: not yet processed. SUBMITTED: paid and waiting to print. PRINTING: in production. SHIPPED: with the carrier. CANCELLED: cancelled before shipping. Live (12 Dec 2026), a cancelled order can still have fulfillment.status SHIPPED and tracking numbers. Neither field confirms a refund.",
             "x-plinth-source": "live"
           },
           "platformId": {
@@ -1253,7 +1253,7 @@
       },
       "Fulfillment": {
         "type": "object",
-        "description": "Shipping and tracking information returned on orders.",
+        "description": "Shipping and tracking information returned on orders. Slant’s Order documentation allows null before shipment.",
         "x-plinth-source": "docs",
         "properties": {
           "status": {
